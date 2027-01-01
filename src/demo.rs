@@ -5224,6 +5224,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 labels_sample(app);
                 app.dialog = Some(Dialog::Labels);
             }
+            "mcp" => crate::ui::settings::mcp::sample(app), // fork: mcp
             // The Communities tab: the list alone, a community's overview
             // beside it, and one of its groups open beside it.
             "communities" | "communities-list" | "communities-chat" => {
@@ -12757,6 +12758,8 @@ mod tests {
             "updates-composer",
             "updates-rtl",
             "pinned",
+            "mcp",       // fork: mcp
+            "mcp,light", // fork: mcp
         ] {
             let mut app = self::app();
             apply_flags(&mut app, Some(page));
@@ -31691,6 +31694,7 @@ mod tests {
                 Stop::Calls,
                 Stop::Updates,
                 Stop::Communities,
+                Stop::Mcp, // fork: mcp
                 Stop::Starred,
                 Stop::Archived,
                 Stop::Locked,
@@ -31810,6 +31814,7 @@ mod tests {
                         Stop::Calls,
                         Stop::Updates,
                         Stop::Communities,
+                        Stop::Mcp, // fork: mcp
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,

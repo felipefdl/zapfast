@@ -1007,6 +1007,7 @@ fastframe_icons::icons! {
         VolumeX => lucide "volume-x",
         WifiOff => "wifi-off",
         X => lucide "x",
+        Plug => "plug", // fork: mcp
     }
 }
 

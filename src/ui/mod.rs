@@ -163,6 +163,7 @@ fn list_pane_only(app: &App) -> bool {
         Page::Updates => app.status_viewer.is_none() && !app.status_composing,
         Page::Communities => app.current_chat().is_none() && app.selected_community.is_none(),
         Page::Settings | Page::Wallpaper => false,
+        Page::Mcp => false, // fork: mcp
     }
 }
 
@@ -243,6 +244,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                     communities::show(app, ui);
                 }
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
+                Page::Mcp => settings::mcp::show(app, ui), // fork: mcp
             }
         });
     if let Some(region) = search_overlay {

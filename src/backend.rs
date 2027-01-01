@@ -1501,6 +1501,8 @@ pub enum Command {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
     },
+    /// Something an MCP tool asks of this account.
+    Mcp(crate::mcp::protocol::Request), // fork: mcp
 }
 
 #[derive(Debug)]
@@ -2361,6 +2363,11 @@ impl Backend {
             let _ = events.send(event);
             self.demo_waker.wake();
         }
+    }
+
+    /// Where the MCP server sends its requests. fork: mcp
+    pub(crate) fn command_sender(&self) -> &mpsc::UnboundedSender<Command> {
+        &self.commands
     }
 
     pub fn poll(&self) -> Vec<Event> {

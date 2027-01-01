@@ -1273,6 +1273,8 @@ pub struct App {
     announced_offline: bool,
     /// "Connecting" is spoken once per offline episode, not on every retry.
     announced_connecting: bool,
+    /// The MCP server, one for every account.
+    pub mcp: crate::mcp::Host, // fork: mcp
 }
 
 /// A message that flashes after a jump to it, as WhatsApp does.
@@ -2279,6 +2281,7 @@ impl App {
             announcer: Default::default(),
             announced_offline: false,
             announced_connecting: false,
+            mcp: Default::default(), // fork: mcp
         };
         // A hand-edited speed snaps to a supported one, so a speed control
         // always shows the speed that plays.
@@ -12879,6 +12882,7 @@ impl App {
                     account.mark_settings_dirty();
                 }
             }
+            Action::Mcp(action) => self.apply_mcp(action), // fork: mcp
         }
     }
 
@@ -13339,6 +13343,7 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(ctx);
+        self.sync_mcp(); // fork: mcp
         // Nobody sees a viewfinder without a window, and its photo is for
         // the chat it was opened in: leaving either, however, ends the camera.
         if self.window_hidden || self.camera_target() != self.camera_chat {
@@ -15306,6 +15311,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.mcp.stop(); // fork: mcp
         self.call_tones.set(None);
         self.keep_awake.set(None);
         self.save_state();
@@ -16082,6 +16088,7 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64, for_us: bool) -
 }
 
 mod calls;
+mod mcp; // fork: mcp
 pub use calls::CallPerson;
 
 /// The composer characters in `start..end`, if the range is a real one.

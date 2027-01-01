@@ -1,0 +1,535 @@
+//! Answers the MCP server from this account's archive and connection.
+//!
+//! Locked chats do not exist here: naming one fails as an unknown id does.
+//! Nothing is marked read and no receipt is sent.
+
+use std::collections::HashMap;
+
+use super::Worker;
+use crate::mcp::protocol::{
+    ChatEntry, ChatList, Identity, ListChats, MessageEntry, MessagePage, ReadMessages, Reply,
+    Request, SearchHit, SearchMessages, SearchResults, SendMessage, SentMessage,
+};
+use crate::model::{Chat, Content, Delivery, Message, ReplyTarget};
+use crate::util::search_key;
+
+const DEFAULT_LIMIT: u32 = 50;
+const MAX_LIMIT: u32 = 200;
+
+impl Worker {
+    pub(super) fn answer_mcp(&mut self, request: Request) {
+        match request {
+            Request::Identity(reply) => answer(reply, || Ok(self.mcp_identity())),
+            Request::ListChats(query, reply) => answer(reply, || self.mcp_chats(&query)),
+            Request::ReadMessages(query, reply) => answer(reply, || self.mcp_messages(&query)),
+            Request::SearchMessages(query, reply) => answer(reply, || self.mcp_search(&query)),
+            Request::SendMessage(message, reply) => answer(reply, || self.mcp_send(message)),
+        }
+    }
+
+    fn mcp_identity(&self) -> Identity {
+        let phone = || crate::model::phone_of(&self.me()).map(crate::util::phone);
+        Identity {
+            name: self
+                .me_name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(phone),
+            connected: self.connected_client().is_some(),
+        }
+    }
+
+    /// Refuses while the locks are not known yet, as the window is refused.
+    fn mcp_private_content(&self) -> Result<(), String> {
+        if self.privacy_ready {
+            Ok(())
+        } else {
+            Err("ZapFast is still learning which chats are locked, which needs a linked and connected account. Try again shortly.".to_owned())
+        }
+    }
+
+    fn mcp_chat(&self, id: &str) -> Result<Chat, String> {
+        self.mcp_private_content()?;
+        self.archive
+            .chat(&self.canonical_str(id))
+            .map_err(unreadable)?
+            .filter(|chat| !chat.locked)
+            .ok_or_else(|| "No chat has this id. Use list_chats to find it.".to_owned())
+    }
+
+    fn mcp_chats(&self, query: &ListChats) -> Result<ChatList, String> {
+        self.mcp_private_content()?;
+        let needle = search_key(query.query.as_deref().unwrap_or_default().trim());
+        let chats = self
+            .archive
+            .chats()
+            .map_err(unreadable)?
+            .into_iter()
+            .filter(|chat| {
+                !chat.locked
+                    && !chat.is_parent_group
+                    // As the chat list: an empty row under a privacy id
+                    // stands for a chat listed under its number.
+                    && (chat.last.is_some() || self.canonical_str(&chat.id) == chat.id)
+                    && (!query.unread_only || chat.unread > 0 || chat.marked_unread)
+                    && (needle.is_empty() || search_key(&chat.name).contains(&needle))
+            })
+            .take(limit(query.limit))
+            .map(|chat| ChatEntry {
+                is_group: chat.is_group(),
+                last_message_at: (chat.last_activity > 0).then(|| iso(chat.last_activity)),
+                last_message: chat.last.map(|last| self.pn_tokens(&last.summary)),
+                id: chat.id,
+                name: chat.name,
+                archived: chat.archived,
+                unread_count: chat.unread,
+                marked_unread: chat.marked_unread,
+            })
+            .collect();
+        Ok(ChatList { chats })
+    }
+
+    fn mcp_messages(&self, query: &ReadMessages) -> Result<MessagePage, String> {
+        let chat = self.mcp_chat(&query.chat)?;
+        let before = match &query.before {
+            Some(id) => Some(
+                self.archive
+                    .message(&chat.id, id)
+                    .map_err(unreadable)?
+                    .ok_or("No message in this chat has the id given as `before`.")?,
+            ),
+            None => None,
+        };
+        let limit = limit(query.limit);
+        let mut messages = self
+            .archive
+            .messages(
+                &chat.id,
+                before
+                    .as_ref()
+                    .map(|message| (message.timestamp, message.id.as_str())),
+                limit + 1,
+            )
+            .map_err(unreadable)?;
+        let has_more = messages.len() > limit;
+        if has_more {
+            messages.remove(0);
+        }
+        Ok(MessagePage {
+            messages: messages
+                .into_iter()
+                .map(|message| self.mcp_message(message))
+                .collect(),
+            chat_id: chat.id,
+            chat_name: chat.name,
+            has_more,
+        })
+    }
+
+    fn mcp_search(&self, query: &SearchMessages) -> Result<SearchResults, String> {
+        self.mcp_private_content()?;
+        let needle = query.query.trim();
+        if needle.is_empty() {
+            return Err("`query` is empty.".to_owned());
+        }
+        let limit = limit(query.limit);
+        let mut names = HashMap::new();
+        let messages = match &query.chat {
+            Some(id) => {
+                let chat = self.mcp_chat(id)?;
+                let found = self
+                    .archive
+                    .search_chat_messages(&chat.id, needle, None, None, limit);
+                names.insert(chat.id, chat.name);
+                found
+            }
+            None => self.archive.search_unlocked_messages(needle, limit),
+        }
+        .map_err(unreadable)?;
+        let results = messages
+            .into_iter()
+            .map(|message| SearchHit {
+                chat_id: message.chat.clone(),
+                chat_name: names
+                    .entry(message.chat.clone())
+                    .or_insert_with(|| {
+                        let chat = self.archive.chat(&message.chat).ok().flatten();
+                        chat.map(|chat| chat.name).unwrap_or_default()
+                    })
+                    .clone(),
+                message: self.mcp_message(message),
+            })
+            .collect();
+        Ok(SearchResults { results })
+    }
+
+    /// Sends through [`Worker::send_text`], as the composer does. Everything
+    /// it would refuse is refused here first: its refusal goes to the window,
+    /// which would put the text in the person's composer.
+    fn mcp_send(&mut self, message: SendMessage) -> Result<SentMessage, String> {
+        let chat = self.mcp_chat(&message.chat)?.id;
+        let text = message.text.trim();
+        if text.is_empty() {
+            return Err("`text` is empty.".to_owned());
+        }
+        if self.connected_client().is_none() {
+            return Err("The account is not connected to WhatsApp. Nothing was sent.".to_owned());
+        }
+        if !self.destination_writable(&chat) {
+            return Err(
+                "This chat takes no messages: it is read-only or blocked. Nothing was sent."
+                    .to_owned(),
+            );
+        }
+        let quoting = message.reply_to.map(ReplyTarget::from);
+        if self.quote_target(&chat, quoting.as_ref()).is_err() {
+            return Err(
+                "The message in `reply_to` cannot be quoted in this chat. Nothing was sent."
+                    .to_owned(),
+            );
+        }
+        let last = self.archive.last_message_row();
+        self.send_text(chat.clone(), text.to_owned(), quoting, Vec::new(), None);
+        let message_id = last
+            .and_then(|last| self.archive.own_message_after(&chat, last))
+            .ok()
+            .flatten();
+        Ok(SentMessage {
+            chat_id: chat,
+            message_id,
+            status: "accepted".to_owned(),
+        })
+    }
+
+    fn mcp_message(&self, mut message: Message) -> MessageEntry {
+        self.polish(&mut message);
+        let sender = self.canonical_str(&message.sender);
+        let names: Vec<(String, String)> = message
+            .mentions
+            .iter()
+            .filter_map(|mention| Some((mention.user.clone(), self.name_for(&mention.id)?)))
+            .collect();
+        MessageEntry {
+            sent_at: iso(message.timestamp),
+            sender: if message.from_me {
+                "You".to_owned()
+            } else {
+                self.contact_name(&sender)
+                    .or(message.sender_name)
+                    .or_else(|| self.name_for(&sender))
+                    .unwrap_or_else(|| "Unknown".to_owned())
+            },
+            from_me: message.from_me,
+            kind: kind(&message.content).to_owned(),
+            text: crate::mentions::spell_out(&described(&message.content), &names),
+            reply_to: message.quoted.map(|quoted| quoted.id),
+            status: delivery(message.status).map(str::to_owned),
+            edited: message.edited,
+            id: message.id,
+        }
+    }
+}
+
+/// Answers `reply`, unless its tool gave up waiting: a message it was told
+/// had not been sent must not go out later.
+fn answer<T>(reply: Reply<T>, result: impl FnOnce() -> Result<T, String>) {
+    if !reply.is_closed() {
+        let _ = reply.send(result());
+    }
+}
+
+fn limit(asked: Option<u32>) -> usize {
+    asked.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
+}
+
+fn unreadable(error: rusqlite::Error) -> String {
+    log::warn!("could not read the archive for the MCP server: {error}");
+    "ZapFast could not read its message archive.".to_owned()
+}
+
+/// `seconds` of Unix time as ISO 8601 in UTC.
+fn iso(seconds: i64) -> String {
+    jiff::Timestamp::from_second(seconds)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_string()
+}
+
+/// The whole text, or what the chat list would say with the details a reader
+/// without the picture needs.
+fn described(content: &Content) -> String {
+    let mut text = content.full_summary();
+    match content {
+        Content::Document {
+            caption: Some(caption),
+            ..
+        }
+        | Content::StickerPack {
+            caption: Some(caption),
+            ..
+        } if !caption.trim().is_empty() => {
+            text.push('\n');
+            text.push_str(caption);
+        }
+        Content::Poll { options, .. } => {
+            for option in options {
+                text.push_str("\n- ");
+                text.push_str(option);
+            }
+        }
+        _ => {}
+    }
+    text
+}
+
+fn kind(content: &Content) -> &'static str {
+    match content {
+        Content::Text { .. } | Content::Interactive { .. } => "text",
+        Content::Image { .. } => "image",
+        Content::Video { gif: true, .. } => "gif",
+        Content::Video { .. } => "video",
+        Content::Audio {
+            voice_note: true, ..
+        } => "voice",
+        Content::Audio { .. } => "audio",
+        Content::Document { .. } => "document",
+        Content::Sticker { .. } => "sticker",
+        Content::StickerPack { .. } => "sticker_pack",
+        Content::Location { .. } => "location",
+        Content::LiveLocation { .. } => "live_location",
+        Content::Contact { .. } => "contact",
+        Content::Poll { .. } => "poll",
+        Content::Revoked => "deleted",
+        Content::DisappearingTimer { .. } => "notice",
+        Content::GroupInvitation { .. } => "group_invitation",
+        Content::PhoneOnly {
+            view_once: true, ..
+        } => "view_once",
+        Content::PhoneOnly { .. } => "phone_only",
+        Content::Call { .. } => "call",
+        // Kinds upstream adds later included.
+        _ => "unsupported",
+    }
+}
+
+fn delivery(status: Delivery) -> Option<&'static str> {
+    Some(match status {
+        Delivery::None => return None,
+        Delivery::Pending => "pending",
+        Delivery::Sent => "sent",
+        Delivery::Delivered => "delivered",
+        Delivery::Read => "read",
+        Delivery::Played => "played",
+        Delivery::Failed => "failed",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::super::receipt_tests::worker;
+    use super::*;
+    use crate::archive::tests::message;
+
+    const JORDAN: &str = "15550002222@s.whatsapp.net";
+    const LOCKED: &str = "15550003333@s.whatsapp.net";
+
+    fn ask<T>(worker: &mut Worker, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, String> {
+        let (reply, mut answer) = oneshot::channel();
+        worker.answer_mcp(request(reply));
+        answer.try_recv().expect("the worker answers at once")
+    }
+
+    fn list(worker: &mut Worker, query: Option<&str>, unread_only: bool) -> Vec<ChatEntry> {
+        let query = ListChats {
+            account: None,
+            query: query.map(str::to_owned),
+            unread_only,
+            limit: None,
+        };
+        ask(worker, |reply| Request::ListChats(query, reply))
+            .unwrap()
+            .chats
+    }
+
+    fn read(
+        worker: &mut Worker,
+        chat: &str,
+        limit: u32,
+        before: Option<&str>,
+    ) -> Result<MessagePage, String> {
+        let query = ReadMessages {
+            account: None,
+            chat: chat.into(),
+            limit: Some(limit),
+            before: before.map(str::to_owned),
+        };
+        ask(worker, |reply| Request::ReadMessages(query, reply))
+    }
+
+    fn search(
+        worker: &mut Worker,
+        words: &str,
+        chat: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, String> {
+        let query = SearchMessages {
+            account: None,
+            query: words.into(),
+            chat: chat.map(str::to_owned),
+            limit: Some(limit),
+        };
+        ask(worker, |reply| Request::SearchMessages(query, reply)).map(|found| found.results)
+    }
+
+    fn send(worker: &mut Worker, chat: &str, text: &str) -> Result<SentMessage, String> {
+        let message = SendMessage {
+            account: None,
+            chat: chat.into(),
+            text: text.into(),
+            reply_to: None,
+        };
+        ask(worker, |reply| Request::SendMessage(message, reply))
+    }
+
+    /// Jordan's chat with five messages, two unread, and Riley's locked one
+    /// with newer messages than any of them.
+    fn stocked() -> (Worker, std::sync::mpsc::Receiver<crate::backend::Event>) {
+        let (worker, events, _, _) = worker();
+        let archive = &worker.archive;
+        archive.ensure_chat(JORDAN, "Jordan Park").unwrap();
+        archive.ensure_chat(LOCKED, "Riley Brooks").unwrap();
+        for n in 1..=5 {
+            let row = message(JORDAN, &format!("m{n}"), 1_000 + n, n == 1);
+            archive.insert_message(&row, None).unwrap();
+        }
+        archive.bump_unread(JORDAN).unwrap();
+        archive.bump_unread(JORDAN).unwrap();
+        for n in 1..=5 {
+            let row = message(LOCKED, &format!("secret{n}"), 2_000 + n, false);
+            archive.insert_message(&row, None).unwrap();
+        }
+        archive.set_locked(LOCKED, true).unwrap();
+        (worker, events)
+    }
+
+    fn ids(page: &MessagePage) -> Vec<&str> {
+        page.messages.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    #[test]
+    fn list_chats_filters_and_leaves_out_locked_chats() {
+        let (mut worker, _events) = stocked();
+        worker
+            .archive
+            .ensure_chat("15550004444@s.whatsapp.net", "Empty")
+            .unwrap();
+        let chats = list(&mut worker, Some("jordan"), true);
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, JORDAN);
+        assert_eq!(chats[0].name, "Jordan Park");
+        assert_eq!(chats[0].unread_count, 2);
+        assert_eq!(
+            chats[0].last_message_at.as_deref(),
+            Some("1970-01-01T00:16:45Z")
+        );
+        assert_eq!(chats[0].last_message.as_deref(), Some("message m5"));
+        assert!(list(&mut worker, Some("riley"), false).is_empty());
+        assert_eq!(list(&mut worker, None, false).len(), 2);
+        assert_eq!(list(&mut worker, None, true).len(), 1);
+    }
+
+    #[test]
+    fn read_messages_pages_backwards_without_marking_read() {
+        let (mut worker, events) = stocked();
+        let newest = read(&mut worker, JORDAN, 2, None).unwrap();
+        assert_eq!(ids(&newest), ["m4", "m5"]);
+        assert!(newest.has_more);
+        let middle = read(&mut worker, JORDAN, 2, Some("m4")).unwrap();
+        assert_eq!(ids(&middle), ["m2", "m3"]);
+        assert!(middle.has_more);
+        let oldest = read(&mut worker, JORDAN, 2, Some("m2")).unwrap();
+        assert_eq!(ids(&oldest), ["m1"]);
+        assert!(!oldest.has_more);
+        assert_eq!(oldest.messages[0].sender, "You");
+        assert_eq!(oldest.messages[0].status.as_deref(), Some("pending"));
+        assert_eq!(oldest.messages[0].kind, "text");
+        assert!(read(&mut worker, JORDAN, 2, Some("missing")).is_err());
+        let chat = worker.archive.chat(JORDAN).unwrap().unwrap();
+        assert_eq!(chat.unread, 2, "still unread");
+        assert!(events.try_recv().is_err(), "the window hears nothing");
+    }
+
+    #[test]
+    fn locked_chats_read_as_unknown_ones_and_take_no_search_results() {
+        let (mut worker, _events) = stocked();
+        let unknown = read(&mut worker, "15550009999@s.whatsapp.net", 5, None).unwrap_err();
+        assert_eq!(read(&mut worker, LOCKED, 5, None).unwrap_err(), unknown);
+        assert_eq!(
+            search(&mut worker, "message", Some(LOCKED), 5).unwrap_err(),
+            unknown
+        );
+        assert_eq!(send(&mut worker, LOCKED, "Hello").unwrap_err(), unknown);
+        // The locked chat's newer matches do not use up the limit.
+        let hits = search(&mut worker, "message", None, 3).unwrap();
+        let found: Vec<&str> = hits.iter().map(|hit| hit.message.id.as_str()).collect();
+        assert_eq!(found, ["m5", "m4", "m3"]);
+        assert!(hits.iter().all(|hit| hit.chat_name == "Jordan Park"));
+        assert!(search(&mut worker, "secret", None, 5).unwrap().is_empty());
+        let one = search(&mut worker, "m2", Some(JORDAN), 5).unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_answered_before_the_locks_are_known() {
+        let (mut worker, _events) = stocked();
+        worker.privacy_ready = false;
+        let query = ListChats {
+            account: None,
+            query: None,
+            unread_only: false,
+            limit: None,
+        };
+        assert!(ask(&mut worker, |reply| Request::ListChats(query, reply)).is_err());
+        assert!(read(&mut worker, JORDAN, 5, None).is_err());
+        assert!(search(&mut worker, "message", None, 5).is_err());
+        assert!(send(&mut worker, JORDAN, "Hello").is_err());
+    }
+
+    #[test]
+    fn send_message_refuses_offline_without_touching_the_window() {
+        let (mut worker, events) = stocked();
+        let last = worker.archive.last_message_row().unwrap();
+        let refusal = send(&mut worker, JORDAN, "Hello").unwrap_err();
+        assert!(refusal.contains("not connected"), "{refusal}");
+        assert_eq!(worker.archive.last_message_row().unwrap(), last);
+        assert!(events.try_recv().is_err(), "nothing for the composer");
+    }
+
+    /// The id a send reports: the row stored since, ours, and in that chat.
+    #[test]
+    fn the_sent_id_is_the_row_stored_since() {
+        let (worker, _events) = stocked();
+        let archive = &worker.archive;
+        let last = archive.last_message_row().unwrap();
+        assert_eq!(archive.own_message_after(JORDAN, last).unwrap(), None);
+        for row in [
+            message(JORDAN, "sent", 900, true),
+            message(JORDAN, "received", 3_000, false),
+            message(LOCKED, "elsewhere", 3_000, true),
+        ] {
+            archive.insert_message(&row, None).unwrap();
+        }
+        assert_eq!(
+            archive.own_message_after(JORDAN, last).unwrap().as_deref(),
+            Some("sent")
+        );
+    }
+
+    #[test]
+    fn a_send_its_tool_gave_up_on_is_dropped() {
+        let (reply, answer) = oneshot::channel::<Result<(), String>>();
+        drop(answer);
+        super::answer(reply, || panic!("carried out after giving up"));
+    }
+}

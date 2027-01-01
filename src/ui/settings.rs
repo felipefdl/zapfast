@@ -16,6 +16,10 @@ use crate::wallpaper;
 
 use super::widgets;
 
+// fork: mcp. A child of Settings, whose sections and rows the page is made of.
+#[path = "mcp.rs"]
+pub(crate) mod mcp;
+
 /// The settings search field, which Ctrl+F focuses on this page.
 pub const SEARCH_ID: &str = "settings-search";
 

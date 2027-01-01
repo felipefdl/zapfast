@@ -43,6 +43,7 @@ pub enum Stop {
     Calls,
     Updates,
     Communities,
+    Mcp, // fork: mcp
     AllUnread,
     Starred,
     Archived,

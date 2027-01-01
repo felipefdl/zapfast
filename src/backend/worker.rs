@@ -60,6 +60,7 @@ mod interactive;
 mod link_preview;
 mod link_preview_setting;
 mod link_watch;
+mod mcp; // fork: mcp
 mod message_secrets;
 mod mp4_index;
 mod new_group;
@@ -11260,6 +11261,7 @@ impl Worker {
                     self.emit_communities();
                 }
             }
+            Command::Mcp(request) => self.answer_mcp(request), // fork: mcp
         }
     }
 

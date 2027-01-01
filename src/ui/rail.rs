@@ -116,6 +116,7 @@ pub enum Destination {
     Archived,
     Locked,
     Settings,
+    Mcp, // fork: mcp
 }
 
 impl Destination {
@@ -133,6 +134,7 @@ impl Destination {
             Self::Archived => chats && app.show_archived,
             Self::Locked => chats && app.locked_folder_open(),
             Self::Settings => matches!(app.page, Page::Settings | Page::Wallpaper),
+            Self::Mcp => app.page == Page::Mcp, // fork: mcp
         }
     }
 
@@ -219,6 +221,7 @@ impl Destination {
                 }
             }
             Self::Settings => actions.push(Action::ToggleSettings),
+            Self::Mcp => super::settings::mcp::open(app, &mut actions), // fork: mcp
         }
         actions
     }
@@ -288,6 +291,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
             Destination::Calls,
             Destination::Updates,
             Destination::Communities,
+            Destination::Mcp, // fork: mcp
         ];
         let minimum = top.len() as f32 * PLATE
             + (top.len() - 1) as f32 * GAP
@@ -482,6 +486,12 @@ fn destination_button(
             };
             (Icon::Settings, Stop::Settings, super::keys::label(&text))
         }
+        // fork: mcp
+        Destination::Mcp => (
+            Icon::Plug,
+            Stop::Mcp,
+            super::settings::mcp::TITLE.to_owned(),
+        ),
     };
     let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plate = Rect::from_center_size(cell.center(), Vec2::splat(PLATE));

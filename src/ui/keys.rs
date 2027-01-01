@@ -499,6 +499,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         } else if app.page == Page::Settings
             || app.page == Page::Calls
             || app.page == Page::Updates
+            || app.page == Page::Mcp // fork: mcp
             || app.page == Page::Communities
         {
             actions.push(Action::Open(Page::Chats));

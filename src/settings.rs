@@ -588,6 +588,8 @@ pub struct Settings {
     /// The microphone, speaker and camera picked in Settings, for recording,
     /// playback and calls alike.
     pub devices: DevicePreferences,
+    /// The MCP server: whether it runs, its port and its token.
+    pub mcp: crate::mcp::Config, // fork: mcp
 }
 
 /// The devices picked in Settings, each by the system's own id for it
@@ -764,6 +766,7 @@ impl Default for Settings {
             window_y: None,
             window_maximized: false,
             devices: DevicePreferences::default(),
+            mcp: Default::default(), // fork: mcp
         }
     }
 }
@@ -912,7 +915,7 @@ impl Settings {
 
     /// Hands the settings file to `files`, which replaces it off this thread.
     pub fn save_to(&self, files: &fastframe_file::Writer, path: &Path) -> std::io::Result<()> {
-        files.write(path, self.contents()?, fastframe_file::Access::Default);
+        files.write(path, self.contents()?, fastframe_file::Access::Private); // fork: mcp token
         Ok(())
     }
 

@@ -425,3 +425,27 @@ opt-level = 2
 # Compiles the PO catalogs to Rust, leaving out unfinished entries. Ordinary
 # builds do not need gettext tools.
 fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.21.0", features = ["build"] }
+
+# fork: mcp. The MCP server behind the MCP tab (src/mcp/). Tables of their own
+# at the end of the file, so upstream's dependency list merges untouched.
+# The official MCP SDK: protocol, tool schemas and the Streamable HTTP service.
+[dependencies.rmcp]
+version = "3.17.1"
+default-features = false
+features = ["server", "macros", "transport-streamable-http-server"]
+
+# Serves the connections. All four are already in the tree.
+[dependencies.hyper]
+version = "1"
+features = ["http1", "server"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"
+
+# Compares the bearer token in constant time.
+[dependencies.subtle]
+version = "2.6"

@@ -2580,6 +2580,8 @@ pub enum Page {
     Communities,
     Settings,
     Wallpaper,
+    /// The MCP server's page, the same for every account.
+    Mcp, // fork: mcp
 }
 
 /// One status update in the account's status feed. Statuses live for 24
@@ -4810,6 +4812,7 @@ pub enum Action {
     SamplePicture,
     /// Removes all pending attachments and keeps the composer draft.
     ClearPending,
+    Mcp(crate::mcp::PageAction), // fork: mcp
 }
 
 #[cfg(test)]
