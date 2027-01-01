@@ -36,7 +36,7 @@ pub struct ListChats {
     /// Only chats with unread messages or marked as unread.
     #[serde(default)]
     pub unread_only: bool,
-    /// How many chats to return, 50 by default and 200 at most.
+    /// How many chats to return, 20 by default and 200 at most.
     pub limit: Option<u32>,
 }
 
@@ -110,12 +110,19 @@ pub struct ChatEntry {
     pub unread_count: u32,
     /// Marked as unread by hand, whatever the count.
     pub marked_unread: bool,
-    /// ISO 8601, in UTC.
+    /// ISO 8601 in this computer's local time, with its UTC offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_at: Option<String>,
-    /// The first line of the last message.
+    /// The first line of the last message. A leading [label] names what it
+    /// is when it is not text, such as [Photo].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    /// Whether the account's own user wrote the last message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_from_me: Option<bool>,
+    /// Who wrote the last message of a group, when it was someone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_sender: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -132,7 +139,7 @@ pub struct MessagePage {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MessageEntry {
     pub id: String,
-    /// ISO 8601, in UTC.
+    /// ISO 8601 in this computer's local time, with its UTC offset.
     pub sent_at: String,
     /// The sender's name, or "You".
     pub sender: String,

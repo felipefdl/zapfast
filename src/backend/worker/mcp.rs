@@ -14,6 +14,11 @@ use crate::model::{Chat, Content, Delivery, Message, ReplyTarget};
 use crate::util::search_key;
 
 const DEFAULT_LIMIT: u32 = 50;
+/// Chats are asked for to find one or to see what is new: fewer do.
+const DEFAULT_CHATS: u32 = 20;
+/// What the chat list calls a message this computer never received.
+const PHONE_ONLY: &str = "Message on your phone";
+const PHONE_ONLY_CLEAR: &str = "[not synced to this computer: only on the phone]";
 const MAX_LIMIT: u32 = 200;
 
 impl Worker {
@@ -59,7 +64,7 @@ impl Worker {
 
     fn mcp_chats(&self, query: &ListChats) -> Result<ChatList, String> {
         self.mcp_private_content()?;
-        let needle = search_key(query.query.as_deref().unwrap_or_default().trim());
+        let needle = search_key(&plain(query.query.as_deref().unwrap_or_default()));
         let chats = self
             .archive
             .chats()
@@ -72,21 +77,70 @@ impl Worker {
                     // stands for a chat listed under its number.
                     && (chat.last.is_some() || self.canonical_str(&chat.id) == chat.id)
                     && (!query.unread_only || chat.unread > 0 || chat.marked_unread)
-                    && (needle.is_empty() || search_key(&chat.name).contains(&needle))
+                    && (needle.is_empty() || search_key(&plain(&chat.name)).contains(&needle))
             })
-            .take(limit(query.limit))
-            .map(|chat| ChatEntry {
-                is_group: chat.is_group(),
-                last_message_at: (chat.last_activity > 0).then(|| iso(chat.last_activity)),
-                last_message: chat.last.map(|last| self.pn_tokens(&last.summary)),
-                id: chat.id,
-                name: chat.name,
-                archived: chat.archived,
-                unread_count: chat.unread,
-                marked_unread: chat.marked_unread,
+            .take(limit(query.limit.or(Some(DEFAULT_CHATS))))
+            .map(|chat| {
+                let is_group = chat.is_group();
+                let last = chat.last.as_ref();
+                ChatEntry {
+                    is_group,
+                    last_message_at: (chat.last_activity > 0).then(|| iso(chat.last_activity)),
+                    last_message: last.and_then(|last| self.mcp_preview(last)),
+                    last_message_from_me: last.map(|last| last.from_me),
+                    last_message_sender: last
+                        .filter(|last| is_group && !last.from_me)
+                        .map(|last| self.mcp_sender(&last.sender, last.sender_name.clone())),
+                    name: plain(&chat.name),
+                    id: chat.id,
+                    archived: chat.archived,
+                    unread_count: chat.unread,
+                    marked_unread: chat.marked_unread,
+                }
             })
             .collect();
         Ok(ChatList { chats })
+    }
+
+    /// The chat list's preview with its mentions named and its label set
+    /// apart from the text, or nothing for an empty one.
+    fn mcp_preview(&self, last: &crate::model::LastMessage) -> Option<String> {
+        let summary = self.pn_tokens(last.summary.trim());
+        if summary.is_empty() {
+            return None;
+        }
+        if summary == PHONE_ONLY {
+            return Some(PHONE_ONLY_CLEAR.to_owned());
+        }
+        let names: Vec<(String, String)> = self
+            .mention_tokens(&summary)
+            .into_iter()
+            .filter_map(|mention| {
+                let name = self.name_for(&mention.id)?;
+                Some((mention.user, name))
+            })
+            .collect();
+        let text = crate::mentions::spell_out(&summary, &names);
+        Some(if last.labelled {
+            match text.split_once(": ") {
+                Some((label, rest)) => format!("[{label}] {rest}"),
+                None => format!("[{text}]"),
+            }
+        } else {
+            text
+        })
+    }
+
+    /// The name of who sent a message that is not ours.
+    fn mcp_sender(&self, sender: &str, pushed: Option<String>) -> String {
+        let sender = self.canonical_str(sender);
+        plain(
+            &self
+                .contact_name(&sender)
+                .or(pushed)
+                .or_else(|| self.name_for(&sender))
+                .unwrap_or_else(|| "Unknown".to_owned()),
+        )
     }
 
     fn mcp_messages(&self, query: &ReadMessages) -> Result<MessagePage, String> {
@@ -203,7 +257,6 @@ impl Worker {
 
     fn mcp_message(&self, mut message: Message) -> MessageEntry {
         self.polish(&mut message);
-        let sender = self.canonical_str(&message.sender);
         let names: Vec<(String, String)> = message
             .mentions
             .iter()
@@ -214,10 +267,7 @@ impl Worker {
             sender: if message.from_me {
                 "You".to_owned()
             } else {
-                self.contact_name(&sender)
-                    .or(message.sender_name)
-                    .or_else(|| self.name_for(&sender))
-                    .unwrap_or_else(|| "Unknown".to_owned())
+                self.mcp_sender(&message.sender, message.sender_name)
             },
             from_me: message.from_me,
             kind: kind(&message.content).to_owned(),
@@ -247,17 +297,43 @@ fn unreadable(error: rusqlite::Error) -> String {
     "ZapFast could not read its message archive.".to_owned()
 }
 
-/// `seconds` of Unix time as ISO 8601 in UTC.
+/// `seconds` of Unix time as ISO 8601 in this computer's time zone, with
+/// its offset.
 fn iso(seconds: i64) -> String {
+    iso_in(seconds, jiff::tz::TimeZone::system())
+}
+
+fn iso_in(seconds: i64, zone: jiff::tz::TimeZone) -> String {
     jiff::Timestamp::from_second(seconds)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(zone)
+        .strftime("%Y-%m-%dT%H:%M:%S%:z")
         .to_string()
+}
+
+/// `name` without the invisible direction marks some names carry, which an
+/// agent cannot see and would fail to match.
+fn plain(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// The whole text, or what the chat list would say with the details a reader
 /// without the picture needs.
 fn described(content: &Content) -> String {
     let mut text = content.full_summary();
+    if text == PHONE_ONLY {
+        return PHONE_ONLY_CLEAR.to_owned();
+    }
     match content {
         Content::Document {
             caption: Some(caption),
@@ -431,12 +507,30 @@ mod tests {
         assert_eq!(chats[0].unread_count, 2);
         assert_eq!(
             chats[0].last_message_at.as_deref(),
-            Some("1970-01-01T00:16:45Z")
+            Some(iso(1_005).as_str())
         );
         assert_eq!(chats[0].last_message.as_deref(), Some("message m5"));
         assert!(list(&mut worker, Some("riley"), false).is_empty());
         assert_eq!(list(&mut worker, None, false).len(), 2);
         assert_eq!(list(&mut worker, None, true).len(), 1);
+        let chats = list(&mut worker, Some("jordan"), true);
+        assert_eq!(chats[0].last_message_from_me, Some(false));
+        assert_eq!(chats[0].last_message_sender, None);
+    }
+
+    #[test]
+    fn times_are_local_with_their_offset() {
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        // 02:46 UTC on January 1 is still December 31 there.
+        assert_eq!(iso_in(1_798_771_560, zone), "2026-12-31T21:46:00-05:00");
+    }
+
+    #[test]
+    fn invisible_marks_leave_names() {
+        assert_eq!(
+            plain("\u{200E}\u{202A}Jordan & Riley\u{202C} "),
+            "Jordan & Riley"
+        );
     }
 
     #[test]
