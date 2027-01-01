@@ -21,6 +21,9 @@ pub enum Request {
     Message(GetMessage, Reply<MessageState>),
     Prepare(Prepare, Reply<Prepared>),
     SentAfter(SentAfter, Reply<Option<MessageEntry>>),
+    ChatInfo(GetChat, Reply<ChatInfo>),
+    Labels(Reply<LabelList>),
+    InviteLink(GroupLink, Reply<InviteLink>),
 }
 
 /// Who an account is, as its worker knows it.
@@ -262,6 +265,7 @@ pub struct Prepare {
 pub struct Prepared {
     pub chat_id: String,
     pub chat_name: String,
+    pub is_group: bool,
     /// The archive's last row, to find what the tool sends after it.
     pub last_row: i64,
 }
@@ -482,4 +486,262 @@ pub struct Done {
     /// The new message's id, for something sent and filed already.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetChat {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatInfo {
+    pub id: String,
+    pub name: String,
+    pub is_group: bool,
+    pub archived: bool,
+    pub pinned: bool,
+    pub muted: bool,
+    pub favorite: bool,
+    pub unread_count: u32,
+    /// Names of the labels the chat wears.
+    pub labels: Vec<String>,
+    /// The disappearing-message timer in seconds; 0 is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disappearing_seconds: Option<u32>,
+    /// A group's description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A group's members, once ZapFast has loaded them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberEntry>,
+    /// Whether the user is an admin of the group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub you_are_admin: Option<bool>,
+    /// Whether the user left the group.
+    pub left: bool,
+    /// A group's permissions, once WhatsApp has said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<GroupPermissions>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MemberEntry {
+    /// The person's chat id, which the group tools take as `member`.
+    pub id: String,
+    pub name: String,
+    pub admin: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroupPermissions {
+    pub only_admins_send_messages: bool,
+    pub members_add_members: bool,
+    pub admins_approve_new_members: bool,
+    pub members_share_invite_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_admins_edit_info: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListLabels {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LabelList {
+    pub labels: Vec<LabelEntry>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LabelEntry {
+    pub id: String,
+    pub name: String,
+    /// #rrggbb.
+    pub color: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveLabel {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The id or name of the label to change. Leave it out to create one.
+    pub label: Option<String>,
+    /// The label's name; needed to create one.
+    pub name: Option<String>,
+    /// #rrggbb.
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteLabel {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The label's id or name.
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetChatLabels {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Every label the chat should wear, by id or name. Empty takes all off.
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendSticker {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Absolute path of a WebP sticker on this computer, such as the `file`
+    /// of a sticker message.
+    pub path: String,
+    /// Id of a message in the same chat to quote.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendGif {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// https address of the GIF as an MP4 file, as GIPHY and Tenor offer.
+    pub mp4_url: String,
+    /// Id of a message in the same chat to quote.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetTyping {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// true shows "typing…" to the chat, false stops it.
+    pub typing: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetTimer {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// "off", "24h", "7d" or "90d".
+    pub duration: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteChat {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// true removes the messages and keeps the chat in the list.
+    #[serde(default)]
+    pub keep_chat: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlockContact {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The person's chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// false unblocks.
+    pub blocked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateGroup {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group's name.
+    pub name: String,
+    /// The people to add, each by chat id, name or phone number.
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateGroup {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// A new name for the group.
+    pub name: Option<String>,
+    /// A new description; empty removes it.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddGroupMembers {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// The people to add, each by chat id, name or phone number.
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChangeGroupMember {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// The member's id, from get_chat.
+    pub member: String,
+    /// "promote" makes them an admin, "demote" dismisses an admin, "remove"
+    /// takes them out of the group.
+    pub change: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetGroupPermission {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// "edit_info", "send_messages", "add_members" or "approve_members".
+    pub permission: String,
+    /// true lets every member do it (for approve_members: turns approval
+    /// on); false keeps it to admins (turns approval off).
+    pub members: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupLink {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// true revokes the current link and makes a new one, for admins.
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InviteLink {
+    /// Anyone with this link can join the group.
+    pub link: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LeaveGroup {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The group: its id or its name or part of it.
+    pub chat: String,
+    /// Also move the chat to Archived.
+    #[serde(default)]
+    pub archive: bool,
 }

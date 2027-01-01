@@ -301,6 +301,8 @@ mod tests {
                 "list_chats",
                 "read_messages",
                 "search_messages",
+                "get_chat",
+                "list_labels",
             ]
             .iter()
             .any(|name| tool["name"] == *name);

@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use super::Worker;
 use crate::archive::mcp::{Filter, Position};
 use crate::mcp::protocol::{
-    ChatEntry, ChatList, GetMessage, Identity, ListChats, MessageEntry, MessagePage, MessageState,
-    Prepare, Prepared, ReadMessages, Reply, Request, SearchHit, SearchMessages, SearchResults,
-    SendMessage, SentAfter, SentMessage,
+    ChatEntry, ChatInfo, ChatList, GetChat, GetMessage, GroupLink, GroupPermissions, Identity,
+    InviteLink, LabelEntry, LabelList, ListChats, MemberEntry, MessageEntry, MessagePage,
+    MessageState, Prepare, Prepared, ReadMessages, Reply, Request, SearchHit, SearchMessages,
+    SearchResults, SendMessage, SentAfter, SentMessage,
 };
 use crate::model::{Chat, Content, Delivery, Message, ReplyTarget};
 use crate::util::search_key;
@@ -34,6 +35,9 @@ impl Worker {
             Request::Message(query, reply) => answer(reply, || self.mcp_state(&query)),
             Request::Prepare(query, reply) => answer(reply, || self.mcp_prepare(&query)),
             Request::SentAfter(query, reply) => answer(reply, || self.mcp_sent_after(&query)),
+            Request::ChatInfo(query, reply) => answer(reply, || self.mcp_chat_info(&query)),
+            Request::Labels(reply) => answer(reply, || self.mcp_labels()),
+            Request::InviteLink(query, reply) => self.mcp_invite_link(&query, reply),
         }
     }
 
@@ -353,6 +357,7 @@ impl Worker {
         }
         Ok(Prepared {
             last_row: self.archive.last_message_row().map_err(unreadable)?,
+            is_group: chat.is_group(),
             chat_name: plain(&chat.name),
             chat_id: chat.id,
         })
@@ -372,6 +377,107 @@ impl Worker {
             None => None,
         };
         Ok(message.map(|message| self.mcp_message(message)))
+    }
+
+    /// Everything a tool may say about one chat.
+    fn mcp_chat_info(&self, query: &GetChat) -> Result<ChatInfo, String> {
+        let chat = self.mcp_chat(&query.chat)?;
+        let known = self.archive.labels().map_err(unreadable)?;
+        let labels = self
+            .archive
+            .chat_labels(&chat.id)
+            .map_err(unreadable)?
+            .iter()
+            .filter_map(|id| known.iter().find(|label| &label.id == id))
+            .map(|label| label.name.clone())
+            .collect();
+        let is_group = chat.is_group();
+        let settings = chat.group_settings.as_ref();
+        let members = chat
+            .participants
+            .iter()
+            .map(|id| MemberEntry {
+                name: self.mcp_sender(id, None),
+                admin: settings.is_some_and(|settings| settings.admins.contains(id)),
+                id: id.clone(),
+            })
+            .collect();
+        Ok(ChatInfo {
+            labels,
+            members,
+            is_group,
+            permissions: settings.map(|settings| GroupPermissions {
+                only_admins_send_messages: settings.announce,
+                members_add_members: settings.members_add,
+                admins_approve_new_members: settings.approval,
+                members_share_invite_link: settings.members_share_link,
+                only_admins_edit_info: chat.info_locked,
+            }),
+            you_are_admin: is_group.then_some(chat.admin),
+            description: chat.group_description.filter(|text| !text.is_empty()),
+            disappearing_seconds: chat.ephemeral_expiration,
+            name: plain(&chat.name),
+            id: chat.id,
+            archived: chat.archived,
+            pinned: chat.pinned,
+            muted: chat.muted_until.is_some(),
+            favorite: chat.favorite,
+            unread_count: chat.unread,
+            left: chat.left,
+        })
+    }
+
+    fn mcp_labels(&self) -> Result<LabelList, String> {
+        let labels = self
+            .archive
+            .labels()
+            .map_err(unreadable)?
+            .into_iter()
+            .map(|label| LabelEntry {
+                id: label.id,
+                name: label.name,
+                color: label.color_hex,
+            })
+            .collect();
+        Ok(LabelList { labels })
+    }
+
+    /// Asks WhatsApp for a group's invite link and answers the tool with it.
+    /// The link is a secret: it is neither logged nor kept.
+    fn mcp_invite_link(&self, query: &GroupLink, reply: Reply<InviteLink>) {
+        let reset = query.reset;
+        let ready = self.mcp_chat(&query.chat).and_then(|chat| {
+            let allowed = if reset {
+                chat.can_manage_group()
+            } else {
+                chat.can_share_invite_link()
+            };
+            if !chat.is_group() || !allowed {
+                return Err("The user may not do this in this chat: it takes a group, and for the link its admins' leave.".to_owned());
+            }
+            let client = self
+                .client
+                .clone()
+                .ok_or("The account is not connected to WhatsApp.")?;
+            let jid = Self::jid_of(&chat.id).ok_or("This chat has no invite link.")?;
+            Ok((client, jid))
+        });
+        match ready {
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+            Ok((client, jid)) => {
+                tokio::spawn(async move {
+                    let link = client
+                        .groups()
+                        .get_invite_link(jid, reset)
+                        .await
+                        .map(|link| InviteLink { link })
+                        .map_err(|_| "WhatsApp did not give the link.".to_owned());
+                    let _ = reply.send(link);
+                });
+            }
+        }
     }
 
     /// One message as it is now, for a tool waiting on its delivery or file.
@@ -993,6 +1099,35 @@ mod tests {
         let row = message(JORDAN, "photo", 2_000, true);
         worker.archive.insert_message(&row, None).unwrap();
         assert_eq!(after(&mut worker).unwrap().id, "photo");
+    }
+
+    #[test]
+    fn a_chat_tells_its_labels_by_name() {
+        let (mut worker, _events) = stocked();
+        let label = worker
+            .archive
+            .create_label("Clients", "#3b82f6", 1)
+            .unwrap()
+            .unwrap();
+        worker
+            .archive
+            .set_chat_labels(JORDAN, std::slice::from_ref(&label.id))
+            .unwrap();
+        let listed = ask(&mut worker, Request::Labels).unwrap().labels;
+        assert_eq!(listed[0].id, label.id);
+        let query = GetChat {
+            account: None,
+            chat: "Jordan Park".into(),
+        };
+        let chat = ask(&mut worker, |reply| Request::ChatInfo(query, reply)).unwrap();
+        assert_eq!(chat.labels, ["Clients"]);
+        assert!(!chat.is_group);
+        assert_eq!(chat.you_are_admin, None);
+        let locked = GetChat {
+            account: None,
+            chat: LOCKED.into(),
+        };
+        assert!(ask(&mut worker, |reply| Request::ChatInfo(locked, reply)).is_err());
     }
 
     #[test]

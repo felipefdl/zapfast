@@ -10,17 +10,21 @@ use tokio::sync::oneshot;
 
 use super::Registry;
 use super::protocol::{
-    AccountEntry, AccountList, ChatList, CreatePoll, DeleteMessage, Done, EditMessage,
-    ForwardMessages, GetMessage, ListChats, MarkChat, MediaFile, MessagePage, MessageState,
-    PinMessage, Prepare, Prepared, React, ReadMessages, Reply, Request, SearchMessages,
-    SearchResults, SendContact, SendFiles, SendLocation, SendMessage, SendVoice, SentAfter,
-    SentMessage, StarMessage, StartChat, UpdateChat, VotePoll,
+    AccountEntry, AccountList, AddGroupMembers, BlockContact, ChangeGroupMember, ChatInfo,
+    ChatList, CreateGroup, CreatePoll, DeleteChat, DeleteLabel, DeleteMessage, Done, EditMessage,
+    ForwardMessages, GetChat, GetMessage, GroupLink, InviteLink, LabelList, LeaveGroup, ListChats,
+    ListLabels, MarkChat, MediaFile, MessagePage, MessageState, PinMessage, Prepare, Prepared,
+    React, ReadMessages, Reply, Request, SaveLabel, SearchMessages, SearchResults, SendContact,
+    SendFiles, SendGif, SendLocation, SendMessage, SendSticker, SendVoice, SentAfter, SentMessage,
+    SetChatLabels, SetGroupPermission, SetTimer, SetTyping, StarMessage, StartChat, UpdateChat,
+    UpdateGroup, VotePoll,
 };
 use crate::backend::Command;
-use crate::model::{PinDuration, PollDraft, ReplyTarget};
+use crate::group_admin::{MemberChange, Permission};
+use crate::model::{Gif, PinDuration, PollDraft, ReplyTarget};
 
 /// Each tool with the line the MCP page describes it by.
-pub const SUMMARIES: [(&str, &str); 21] = [
+pub const SUMMARIES: [(&str, &str); 39] = [
     ("list_accounts", "Lists the linked WhatsApp accounts."),
     ("list_chats", "Lists chats, by name or unread only."),
     ("read_messages", "Reads a chat's messages, by page or date."),
@@ -48,6 +52,30 @@ pub const SUMMARIES: [(&str, &str); 21] = [
     ("mark_chat", "Marks a chat read or unread."),
     ("update_chat", "Archives, pins or mutes a chat."),
     ("start_chat", "Opens a chat with a phone number."),
+    ("get_chat", "Shows a chat's settings, labels and members."),
+    ("send_sticker", "Sends a WebP sticker."),
+    ("send_gif", "Sends a GIF from its MP4 address."),
+    ("set_typing", "Shows or stops \"typing…\" in a chat."),
+    ("set_disappearing_timer", "Sets a chat's message timer."),
+    ("delete_chat", "Deletes a chat or clears its messages."),
+    ("block_contact", "Blocks or unblocks a person."),
+    ("list_labels", "Lists the labels."),
+    ("save_label", "Creates, renames or recolours a label."),
+    ("delete_label", "Deletes a label."),
+    ("set_chat_labels", "Sets the labels a chat wears."),
+    ("create_group", "Creates a group."),
+    ("update_group", "Renames a group or sets its description."),
+    ("add_group_members", "Adds people to a group."),
+    (
+        "change_group_member",
+        "Promotes, demotes or removes a member.",
+    ),
+    (
+        "set_group_permission",
+        "Changes who may do what in a group.",
+    ),
+    ("group_invite_link", "Gets or resets a group's invite link."),
+    ("leave_group", "Leaves a group."),
 ];
 
 /// How long a tool waits for a worker busy with a sync or a long search.
@@ -145,6 +173,41 @@ impl Tools {
 /// Hands the worker a command, as the window would.
 fn tell(commands: &UnboundedSender<Command>, command: Command) -> Result<(), String> {
     commands.send(command).map_err(|_| NOT_READY.to_owned())
+}
+
+impl Tools {
+    /// The account and the group a tool manages.
+    async fn group(
+        &self,
+        account: Option<&str>,
+        chat: String,
+    ) -> Result<(UnboundedSender<Command>, Prepared), String> {
+        let (commands, chat) = self.prepare(account, chat, false).await?;
+        if chat.is_group {
+            Ok((commands, chat))
+        } else {
+            Err(format!("{} is not a group.", chat.chat_name))
+        }
+    }
+}
+
+/// The label `named` by its id or its name.
+async fn label_of(
+    commands: &UnboundedSender<Command>,
+    named: &str,
+) -> Result<super::protocol::LabelEntry, String> {
+    let named = named.trim();
+    ask(commands, Request::Labels)
+        .await?
+        .labels
+        .into_iter()
+        .find(|label| label.id == named || label.name.eq_ignore_ascii_case(named))
+        .ok_or_else(|| format!("No label is called {named}. See list_labels."))
+}
+
+/// Whether `color` is written `#rrggbb`.
+fn is_color(color: &str) -> bool {
+    color.len() == 7 && color.starts_with('#') && color[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// What a tool answers once ZapFast has its request.
@@ -864,6 +927,554 @@ impl Tools {
         ask(&commands, |reply| Request::Prepare(prepare, reply))
             .await
             .map(requested)
+    }
+
+    #[tool(
+        description = "Show one chat's settings: archived, pinned, muted, labels, disappearing timer, and for a group its description, members with their ids, admins and permissions.",
+        annotations(title = "Get chat", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_chat(
+        &self,
+        Parameters(query): Parameters<GetChat>,
+    ) -> Result<Json<ChatInfo>, String> {
+        let account = self.account(query.account.as_deref())?;
+        ask(&account, |reply| Request::ChatInfo(query, reply))
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "List the labels chats can wear, with their ids and colours.",
+        annotations(title = "List labels", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_labels(
+        &self,
+        Parameters(query): Parameters<ListLabels>,
+    ) -> Result<Json<LabelList>, String> {
+        let account = self.account(query.account.as_deref())?;
+        ask(&account, Request::Labels).await.map(Json)
+    }
+
+    #[tool(
+        description = "Create a label, or rename or recolour one. Labels live on this computer only.",
+        annotations(
+            title = "Save label",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn save_label(
+        &self,
+        Parameters(query): Parameters<SaveLabel>,
+    ) -> Result<Json<LabelList>, String> {
+        let account = self.account(query.account.as_deref())?;
+        let color = match query.color.as_deref().map(str::trim) {
+            Some(color) if is_color(color) => Some(color.to_ascii_lowercase()),
+            Some(_) => return Err("`color` is written #rrggbb.".to_owned()),
+            None => None,
+        };
+        let name = query.name.map(|name| name.trim().to_owned());
+        if name.as_deref() == Some("") {
+            return Err("`name` is empty.".to_owned());
+        }
+        let command = match query.label {
+            Some(label) => {
+                let known = label_of(&account, &label).await?;
+                Command::UpdateLabel {
+                    id: known.id,
+                    name: name.unwrap_or(known.name),
+                    color_hex: color.unwrap_or(known.color),
+                }
+            }
+            None => Command::CreateLabel {
+                name: name.ok_or("A new label needs a `name`.")?,
+                color_hex: color.unwrap_or_else(|| crate::archive::DEFAULT_COLOR.to_owned()),
+            },
+        };
+        tell(&account, command)?;
+        ask(&account, Request::Labels).await.map(Json)
+    }
+
+    #[tool(
+        description = "Delete a label and take it off every chat. It cannot be undone.",
+        annotations(
+            title = "Delete label",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_label(
+        &self,
+        Parameters(query): Parameters<DeleteLabel>,
+    ) -> Result<Json<LabelList>, String> {
+        let account = self.account(query.account.as_deref())?;
+        let label = label_of(&account, &query.label).await?;
+        tell(&account, Command::DeleteLabel(label.id))?;
+        ask(&account, Request::Labels).await.map(Json)
+    }
+
+    #[tool(
+        description = "Set the labels a chat wears, replacing the ones it has.",
+        annotations(
+            title = "Set chat labels",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_chat_labels(
+        &self,
+        Parameters(query): Parameters<SetChatLabels>,
+    ) -> Result<Json<Done>, String> {
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, false)
+            .await?;
+        let mut labels = Vec::new();
+        for label in &query.labels {
+            labels.push(label_of(&commands, label).await?.id);
+        }
+        tell(
+            &commands,
+            Command::SetChatLabels {
+                chat: chat.chat_id.clone(),
+                labels,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Send a WebP sticker from this computer to a chat as the user. It is delivered to real people and repeats if called again.",
+        annotations(
+            title = "Send sticker",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn send_sticker(
+        &self,
+        Parameters(query): Parameters<SendSticker>,
+    ) -> Result<Json<Done>, String> {
+        let path = std::path::PathBuf::from(&query.path);
+        if !path.is_file() {
+            return Err(format!(
+                "{} is not a file on this computer. Nothing was sent.",
+                path.display()
+            ));
+        }
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, true)
+            .await?;
+        tell(
+            &commands,
+            Command::SendSticker {
+                chat: chat.chat_id.clone(),
+                path,
+                quoting: query.reply_to.map(ReplyTarget::from),
+            },
+        )?;
+        Ok(filed(&commands, chat, UPLOAD_WAIT).await)
+    }
+
+    #[tool(
+        description = "Send a GIF to a chat as the user, from the https address of its MP4 file. It is delivered to real people and repeats if called again.",
+        annotations(
+            title = "Send GIF",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn send_gif(&self, Parameters(query): Parameters<SendGif>) -> Result<Json<Done>, String> {
+        let url = query.mp4_url.trim().to_owned();
+        if !url.starts_with("https://") {
+            return Err("`mp4_url` is an https address.".to_owned());
+        }
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, true)
+            .await?;
+        tell(
+            &commands,
+            Command::SendGif {
+                chat: chat.chat_id.clone(),
+                gif: Gif {
+                    id: url.clone(),
+                    still: None,
+                    animated: None,
+                    animated_source: None,
+                    mp4: url,
+                    width: 0,
+                    height: 0,
+                },
+                quoting: query.reply_to.map(ReplyTarget::from),
+            },
+        )?;
+        Ok(filed(&commands, chat, UPLOAD_WAIT).await)
+    }
+
+    #[tool(
+        description = "Show \"typing…\" to a chat as the user, or stop showing it.",
+        annotations(
+            title = "Set typing",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn set_typing(
+        &self,
+        Parameters(query): Parameters<SetTyping>,
+    ) -> Result<Json<Done>, String> {
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, true)
+            .await?;
+        tell(
+            &commands,
+            Command::Composing {
+                chat: chat.chat_id.clone(),
+                composing: query.typing,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Set a chat's disappearing-message timer, or turn it off. Everyone in the chat sees the change, and new messages vanish after that time.",
+        annotations(
+            title = "Set disappearing timer",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn set_disappearing_timer(
+        &self,
+        Parameters(query): Parameters<SetTimer>,
+    ) -> Result<Json<Done>, String> {
+        let seconds = match query.duration.trim() {
+            "off" => 0,
+            "24h" => 86_400,
+            "7d" => 604_800,
+            "90d" => 7_776_000,
+            _ => return Err("`duration` is one of off, 24h, 7d or 90d.".to_owned()),
+        };
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, true)
+            .await?;
+        tell(
+            &commands,
+            Command::SetDisappearingTimer {
+                chat: chat.chat_id.clone(),
+                seconds,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Delete a chat with all its messages from the user's devices, or only clear its messages. It cannot be undone. Do it only when the user asked for exactly this.",
+        annotations(
+            title = "Delete chat",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn delete_chat(
+        &self,
+        Parameters(query): Parameters<DeleteChat>,
+    ) -> Result<Json<Done>, String> {
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, false)
+            .await?;
+        let id = chat.chat_id.clone();
+        let command = if query.keep_chat {
+            Command::ClearChat(id)
+        } else {
+            Command::DeleteChat(id)
+        };
+        tell(&commands, command)?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Block a person, so they can no longer message or call the user, or unblock them.",
+        annotations(
+            title = "Block contact",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn block_contact(
+        &self,
+        Parameters(query): Parameters<BlockContact>,
+    ) -> Result<Json<Done>, String> {
+        let (commands, chat) = self
+            .prepare(query.account.as_deref(), query.chat, false)
+            .await?;
+        if chat.is_group {
+            return Err("Only a person can be blocked, not a group.".to_owned());
+        }
+        tell(
+            &commands,
+            Command::SetBlocked {
+                chat: chat.chat_id.clone(),
+                blocked: query.blocked,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Create a WhatsApp group with the user as its admin and the given people in it. They are added at once and see it. list_chats shows the new group.",
+        annotations(
+            title = "Create group",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_group(
+        &self,
+        Parameters(query): Parameters<CreateGroup>,
+    ) -> Result<Json<Done>, String> {
+        let subject = query.name.trim().to_owned();
+        if subject.is_empty() || query.members.is_empty() {
+            return Err("A group needs a name and at least one member.".to_owned());
+        }
+        let account = query.account.as_deref();
+        let commands = self.account(account)?;
+        let mut members = Vec::new();
+        for member in query.members {
+            let person = self.prepare(account, member, false).await?.1;
+            if person.is_group {
+                return Err(format!("{} is a group, not a person.", person.chat_name));
+            }
+            members.push(person.chat_id);
+        }
+        static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        tell(
+            &commands,
+            Command::CreateGroup {
+                // Counted down from the top, where the window's own drafts,
+                // counted up, never reach.
+                request: REQUEST.fetch_sub(1, std::sync::atomic::Ordering::Relaxed),
+                subject: subject.clone(),
+                members,
+                picture: None,
+            },
+        )?;
+        Ok(Json(Done {
+            chat_id: String::new(),
+            chat_name: subject,
+            status: "requested".to_owned(),
+            message_id: None,
+        }))
+    }
+
+    #[tool(
+        description = "Rename a group or change its description, for everyone in it. Only the fields given change.",
+        annotations(
+            title = "Update group",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn update_group(
+        &self,
+        Parameters(query): Parameters<UpdateGroup>,
+    ) -> Result<Json<Done>, String> {
+        if query.name.is_none() && query.description.is_none() {
+            return Err("Give at least one of `name` or `description`.".to_owned());
+        }
+        let (commands, chat) = self.group(query.account.as_deref(), query.chat).await?;
+        if let Some(name) = query.name {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return Err("`name` is empty.".to_owned());
+            }
+            tell(
+                &commands,
+                Command::SetGroupName {
+                    chat: chat.chat_id.clone(),
+                    name,
+                },
+            )?;
+        }
+        if let Some(description) = query.description {
+            tell(
+                &commands,
+                Command::SetGroupDescription {
+                    chat: chat.chat_id.clone(),
+                    description: description.trim().to_owned(),
+                },
+            )?;
+        }
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Add people to a group. get_chat shows who is in it afterwards; WhatsApp refuses people whose privacy settings forbid it.",
+        annotations(
+            title = "Add group members",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn add_group_members(
+        &self,
+        Parameters(query): Parameters<AddGroupMembers>,
+    ) -> Result<Json<Done>, String> {
+        if query.members.is_empty() {
+            return Err("`members` is empty.".to_owned());
+        }
+        let account = query.account.as_deref();
+        let (commands, chat) = self.group(account, query.chat).await?;
+        let mut members = Vec::new();
+        for member in query.members {
+            members.push(self.prepare(account, member, false).await?.1.chat_id);
+        }
+        tell(
+            &commands,
+            Command::AddGroupMembers {
+                chat: chat.chat_id.clone(),
+                members,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Make a group member an admin, dismiss an admin, or remove a member from the group. It takes the user being an admin.",
+        annotations(
+            title = "Change group member",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn change_group_member(
+        &self,
+        Parameters(query): Parameters<ChangeGroupMember>,
+    ) -> Result<Json<Done>, String> {
+        let change = match query.change.trim() {
+            "promote" => MemberChange::Promote,
+            "demote" => MemberChange::Demote,
+            "remove" => MemberChange::Remove,
+            _ => return Err("`change` is one of promote, demote or remove.".to_owned()),
+        };
+        let (commands, chat) = self.group(query.account.as_deref(), query.chat).await?;
+        tell(
+            &commands,
+            Command::ChangeGroupMember {
+                chat: chat.chat_id.clone(),
+                member: query.member.trim().to_owned(),
+                change,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Change one of a group's permissions: who may edit its info, send messages or add members, and whether admins approve new members. It takes the user being an admin.",
+        annotations(
+            title = "Set group permission",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn set_group_permission(
+        &self,
+        Parameters(query): Parameters<SetGroupPermission>,
+    ) -> Result<Json<Done>, String> {
+        let permission = match query.permission.trim() {
+            "edit_info" => Permission::EditInfo,
+            "send_messages" => Permission::SendMessages,
+            "add_members" => Permission::AddMembers,
+            "approve_members" => Permission::ApproveMembers,
+            _ => {
+                return Err(
+                    "`permission` is one of edit_info, send_messages, add_members or approve_members."
+                        .to_owned(),
+                );
+            }
+        };
+        let (commands, chat) = self.group(query.account.as_deref(), query.chat).await?;
+        tell(
+            &commands,
+            Command::SetGroupPermission {
+                chat: chat.chat_id.clone(),
+                permission,
+                members: query.members,
+            },
+        )?;
+        Ok(requested(chat))
+    }
+
+    #[tool(
+        description = "Get a group's invite link, or revoke it for a new one. Anyone with the link can join the group: share it only where the user asked.",
+        annotations(
+            title = "Group invite link",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn group_invite_link(
+        &self,
+        Parameters(query): Parameters<GroupLink>,
+    ) -> Result<Json<InviteLink>, String> {
+        let account = self.account(query.account.as_deref())?;
+        ask(&account, |reply| Request::InviteLink(query, reply))
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Leave a group as the user. The others see it, and coming back takes an invitation.",
+        annotations(
+            title = "Leave group",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn leave_group(
+        &self,
+        Parameters(query): Parameters<LeaveGroup>,
+    ) -> Result<Json<Done>, String> {
+        let (commands, chat) = self.group(query.account.as_deref(), query.chat).await?;
+        tell(
+            &commands,
+            Command::LeaveGroup {
+                chat: chat.chat_id.clone(),
+                archive: query.archive,
+            },
+        )?;
+        Ok(requested(chat))
     }
 }
 
