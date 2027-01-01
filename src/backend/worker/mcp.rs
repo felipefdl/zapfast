@@ -6,9 +6,11 @@
 use std::collections::HashMap;
 
 use super::Worker;
+use crate::archive::mcp::{Filter, Position};
 use crate::mcp::protocol::{
-    ChatEntry, ChatList, Identity, ListChats, MessageEntry, MessagePage, ReadMessages, Reply,
-    Request, SearchHit, SearchMessages, SearchResults, SendMessage, SentMessage,
+    ChatEntry, ChatList, GetMessage, Identity, ListChats, MessageEntry, MessagePage, MessageState,
+    ReadMessages, Reply, Request, SearchHit, SearchMessages, SearchResults, SendMessage,
+    SentMessage,
 };
 use crate::model::{Chat, Content, Delivery, Message, ReplyTarget};
 use crate::util::search_key;
@@ -29,6 +31,7 @@ impl Worker {
             Request::ReadMessages(query, reply) => answer(reply, || self.mcp_messages(&query)),
             Request::SearchMessages(query, reply) => answer(reply, || self.mcp_search(&query)),
             Request::SendMessage(message, reply) => answer(reply, || self.mcp_send(message)),
+            Request::Message(query, reply) => answer(reply, || self.mcp_state(&query)),
         }
     }
 
@@ -53,13 +56,62 @@ impl Worker {
         }
     }
 
-    fn mcp_chat(&self, id: &str) -> Result<Chat, String> {
+    /// The unlocked chat `named` by its id, a phone number, or its name or
+    /// part of it when that fits one chat only.
+    fn mcp_chat(&self, named: &str) -> Result<Chat, String> {
         self.mcp_private_content()?;
-        self.archive
-            .chat(&self.canonical_str(id))
-            .map_err(unreadable)?
-            .filter(|chat| !chat.locked)
-            .ok_or_else(|| "No chat has this id. Use list_chats to find it.".to_owned())
+        let named = named.trim();
+        let by_id = |id: &str| -> Result<Option<Chat>, String> {
+            Ok(self
+                .archive
+                .chat(&self.canonical_str(id))
+                .map_err(unreadable)?
+                .filter(|chat| !chat.locked))
+        };
+        if let Some(chat) = by_id(named)? {
+            return Ok(chat);
+        }
+        let digits: String = named.chars().filter(char::is_ascii_digit).collect();
+        if digits.len() >= 7
+            && named
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+-() .".contains(c))
+            && let Some(chat) = by_id(&format!("{digits}@s.whatsapp.net"))?
+        {
+            return Ok(chat);
+        }
+        let key = search_key(&plain(named));
+        let mut found: Vec<Chat> = Vec::new();
+        if !key.is_empty() {
+            let chats = self.archive.chats().map_err(unreadable)?;
+            let listed = |chat: &Chat| !chat.locked && !chat.is_parent_group;
+            found = chats
+                .iter()
+                .filter(|chat| listed(chat) && search_key(&plain(&chat.name)) == key)
+                .cloned()
+                .collect();
+            if found.is_empty() {
+                found = chats
+                    .into_iter()
+                    .filter(|chat| listed(chat) && search_key(&plain(&chat.name)).contains(&key))
+                    .collect();
+            }
+        }
+        match found.len() {
+            0 => Err("No chat has this id or name. Use list_chats to find it.".to_owned()),
+            1 => Ok(found.remove(0)),
+            count => {
+                let some: Vec<String> = found
+                    .iter()
+                    .take(8)
+                    .map(|chat| format!("{} ({})", plain(&chat.name), chat.id))
+                    .collect();
+                Err(format!(
+                    "{count} chats fit this name. Pass the id of one: {}.",
+                    some.join(", ")
+                ))
+            }
+        }
     }
 
     fn mcp_chats(&self, query: &ListChats) -> Result<ChatList, String> {
@@ -88,9 +140,15 @@ impl Worker {
                     last_message_at: (chat.last_activity > 0).then(|| iso(chat.last_activity)),
                     last_message: last.and_then(|last| self.mcp_preview(last)),
                     last_message_from_me: last.map(|last| last.from_me),
-                    last_message_sender: last
-                        .filter(|last| is_group && !last.from_me)
-                        .map(|last| self.mcp_sender(&last.sender, last.sender_name.clone())),
+                    last_message_sender: last.map(|last| {
+                        if last.from_me {
+                            "You".to_owned()
+                        } else if is_group {
+                            self.mcp_sender(&last.sender, last.sender_name.clone())
+                        } else {
+                            plain(&chat.name)
+                        }
+                    }),
                     name: plain(&chat.name),
                     id: chat.id,
                     archived: chat.archived,
@@ -145,26 +203,64 @@ impl Worker {
 
     fn mcp_messages(&self, query: &ReadMessages) -> Result<MessagePage, String> {
         let chat = self.mcp_chat(&query.chat)?;
-        let before = match &query.before {
-            Some(id) => Some(
-                self.archive
-                    .message(&chat.id, id)
-                    .map_err(unreadable)?
-                    .ok_or("No message in this chat has the id given as `before`.")?,
-            ),
-            None => None,
-        };
+        let since = query
+            .since
+            .as_deref()
+            .map(|at| when(at, false))
+            .transpose()?;
+        let until = query
+            .until
+            .as_deref()
+            .map(|at| when(at, true))
+            .transpose()?;
         let limit = limit(query.limit);
-        let mut messages = self
-            .archive
-            .messages(
-                &chat.id,
-                before
-                    .as_ref()
-                    .map(|message| (message.timestamp, message.id.as_str())),
-                limit + 1,
-            )
-            .map_err(unreadable)?;
+        let no_such = "No message in this chat has the id given as `before`.";
+        let mut messages = if since.is_none() && until.is_none() {
+            let before = match &query.before {
+                Some(id) => Some(
+                    self.archive
+                        .message(&chat.id, id)
+                        .map_err(unreadable)?
+                        .ok_or(no_such)?,
+                ),
+                None => None,
+            };
+            self.archive
+                .messages(
+                    &chat.id,
+                    before
+                        .as_ref()
+                        .map(|message| (message.timestamp, message.id.as_str())),
+                    limit + 1,
+                )
+                .map_err(unreadable)?
+        } else {
+            let older_than = match &query.before {
+                Some(id) => Some(
+                    self.archive
+                        .message_position(&chat.id, id)
+                        .map_err(unreadable)?
+                        .ok_or(no_such)?,
+                ),
+                None => None,
+            };
+            let filter = Filter {
+                chat: Some(&chat.id),
+                since,
+                until,
+                older_than,
+                ..Filter::default()
+            };
+            let mut rows: Vec<Message> = self
+                .archive
+                .filtered_messages(&filter, limit + 1)
+                .map_err(unreadable)?
+                .into_iter()
+                .map(|(_, message)| message)
+                .collect();
+            rows.reverse();
+            rows
+        };
         let has_more = messages.len() > limit;
         if has_more {
             messages.remove(0);
@@ -174,47 +270,84 @@ impl Worker {
                 .into_iter()
                 .map(|message| self.mcp_message(message))
                 .collect(),
+            chat_name: plain(&chat.name),
             chat_id: chat.id,
-            chat_name: chat.name,
             has_more,
         })
     }
 
     fn mcp_search(&self, query: &SearchMessages) -> Result<SearchResults, String> {
         self.mcp_private_content()?;
-        let needle = query.query.trim();
-        if needle.is_empty() {
-            return Err("`query` is empty.".to_owned());
-        }
+        let chat = query
+            .chat
+            .as_deref()
+            .map(|chat| self.mcp_chat(chat))
+            .transpose()?;
+        let older_than = query.cursor.as_deref().map(position).transpose()?;
+        let filter = Filter {
+            chat: chat.as_ref().map(|chat| chat.id.as_str()),
+            words: query.query.as_deref(),
+            from_me: query.from_me,
+            since: query
+                .since
+                .as_deref()
+                .map(|at| when(at, false))
+                .transpose()?,
+            until: query
+                .until
+                .as_deref()
+                .map(|at| when(at, true))
+                .transpose()?,
+            older_than,
+        };
         let limit = limit(query.limit);
+        let mut rows = self
+            .archive
+            .filtered_messages(&filter, limit + 1)
+            .map_err(unreadable)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = rows
+            .last()
+            .filter(|_| more)
+            .map(|((time, row), _)| format!("{time}:{row}"));
         let mut names = HashMap::new();
-        let messages = match &query.chat {
-            Some(id) => {
-                let chat = self.mcp_chat(id)?;
-                let found = self
-                    .archive
-                    .search_chat_messages(&chat.id, needle, None, None, limit);
-                names.insert(chat.id, chat.name);
-                found
-            }
-            None => self.archive.search_unlocked_messages(needle, limit),
-        }
-        .map_err(unreadable)?;
-        let results = messages
+        let results = rows
             .into_iter()
-            .map(|message| SearchHit {
+            .map(|(_, message)| SearchHit {
                 chat_id: message.chat.clone(),
                 chat_name: names
                     .entry(message.chat.clone())
                     .or_insert_with(|| {
                         let chat = self.archive.chat(&message.chat).ok().flatten();
-                        chat.map(|chat| chat.name).unwrap_or_default()
+                        chat.map(|chat| plain(&chat.name)).unwrap_or_default()
                     })
                     .clone(),
                 message: self.mcp_message(message),
             })
             .collect();
-        Ok(SearchResults { results })
+        Ok(SearchResults {
+            results,
+            next_cursor,
+        })
+    }
+
+    /// One message as it is now, for a tool waiting on its delivery or file.
+    fn mcp_state(&self, query: &GetMessage) -> Result<MessageState, String> {
+        let chat = self.mcp_chat(&query.chat)?;
+        let message = self
+            .archive
+            .message(&chat.id, &query.message)
+            .map_err(unreadable)?
+            .ok_or("No message in this chat has this id.")?;
+        Ok(MessageState {
+            has_media: media(&message.content).is_some(),
+            downloading: self
+                .downloads
+                .contains(&(chat.id.clone(), message.id.clone(), None)),
+            chat_id: chat.id,
+            message: self.mcp_message(message),
+        })
     }
 
     /// Sends through [`Worker::send_text`], as the composer does. Everything
@@ -251,7 +384,7 @@ impl Worker {
         Ok(SentMessage {
             chat_id: chat,
             message_id,
-            status: "accepted".to_owned(),
+            status: "pending".to_owned(),
         })
     }
 
@@ -273,6 +406,9 @@ impl Worker {
             kind: kind(&message.content).to_owned(),
             text: crate::mentions::spell_out(&described(&message.content), &names),
             reply_to: message.quoted.map(|quoted| quoted.id),
+            file: media(&message.content)
+                .and_then(|media| media.path.as_ref())
+                .map(|path| path.display().to_string()),
             status: delivery(message.status).map(str::to_owned),
             edited: message.edited,
             id: message.id,
@@ -399,6 +535,51 @@ fn delivery(status: Delivery) -> Option<&'static str> {
     })
 }
 
+/// The file a message carries, if it is of a kind that has one.
+fn media(content: &Content) -> Option<&crate::model::Media> {
+    match content {
+        Content::Image { media, .. }
+        | Content::Video { media, .. }
+        | Content::Audio { media, .. }
+        | Content::Document { media, .. }
+        | Content::Sticker { media, .. } => Some(media),
+        _ => None,
+    }
+}
+
+/// The Unix second a tool's `since` or `until` names: a moment with its
+/// offset, or a local date and time, or a local date, whose `end` is the
+/// start of the day after.
+fn when(text: &str, end: bool) -> Result<i64, String> {
+    when_in(text, end, jiff::tz::TimeZone::system())
+}
+
+fn when_in(text: &str, end: bool, zone: jiff::tz::TimeZone) -> Result<i64, String> {
+    let text = text.trim();
+    if let Ok(moment) = text.parse::<jiff::Timestamp>() {
+        return Ok(moment.as_second());
+    }
+    let local = if text.len() > 10 {
+        text.parse::<jiff::civil::DateTime>()
+            .and_then(|at| at.to_zoned_datetime(zone))
+    } else {
+        text.parse::<jiff::civil::Date>()
+            .and_then(|day| if end { day.tomorrow() } else { Ok(day) })
+            .and_then(|day| day.to_zoned_datetime(zone))
+    };
+    local
+        .map(|at| at.timestamp().as_second())
+        .map_err(|_| format!("`{text}` is not a date such as 2026-11-20 or 2026-11-20T14:30."))
+}
+
+/// A search's `cursor`, as an earlier answer wrote it.
+fn position(cursor: &str) -> Result<Position, String> {
+    cursor
+        .split_once(':')
+        .and_then(|(time, row)| Some((time.parse().ok()?, row.parse().ok()?)))
+        .ok_or_else(|| "`cursor` is not one search_messages returned.".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::oneshot;
@@ -439,6 +620,8 @@ mod tests {
             chat: chat.into(),
             limit: Some(limit),
             before: before.map(str::to_owned),
+            since: None,
+            until: None,
         };
         ask(worker, |reply| Request::ReadMessages(query, reply))
     }
@@ -451,9 +634,13 @@ mod tests {
     ) -> Result<Vec<SearchHit>, String> {
         let query = SearchMessages {
             account: None,
-            query: words.into(),
+            query: Some(words.into()),
             chat: chat.map(str::to_owned),
             limit: Some(limit),
+            from_me: None,
+            since: None,
+            until: None,
+            cursor: None,
         };
         ask(worker, |reply| Request::SearchMessages(query, reply)).map(|found| found.results)
     }
@@ -515,7 +702,7 @@ mod tests {
         assert_eq!(list(&mut worker, None, true).len(), 1);
         let chats = list(&mut worker, Some("jordan"), true);
         assert_eq!(chats[0].last_message_from_me, Some(false));
-        assert_eq!(chats[0].last_message_sender, None);
+        assert_eq!(chats[0].last_message_sender.as_deref(), Some("Jordan Park"));
     }
 
     #[test]
@@ -625,5 +812,123 @@ mod tests {
         let (reply, answer) = oneshot::channel::<Result<(), String>>();
         drop(answer);
         super::answer(reply, || panic!("carried out after giving up"));
+    }
+
+    fn found(worker: &mut Worker, query: SearchMessages) -> (Vec<String>, Option<String>) {
+        let answer = ask(worker, |reply| Request::SearchMessages(query, reply)).unwrap();
+        let ids = answer
+            .results
+            .into_iter()
+            .map(|hit| hit.message.id)
+            .collect();
+        (ids, answer.next_cursor)
+    }
+
+    fn everything() -> SearchMessages {
+        SearchMessages {
+            account: None,
+            query: None,
+            chat: None,
+            from_me: None,
+            since: None,
+            until: None,
+            limit: None,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn a_chat_is_named_by_name_or_number_unless_locked() {
+        let (mut worker, _events) = stocked();
+        assert_eq!(
+            read(&mut worker, "jordan", 1, None).unwrap().chat_id,
+            JORDAN
+        );
+        assert_eq!(
+            read(&mut worker, "+1 555 000 2222", 1, None)
+                .unwrap()
+                .chat_id,
+            JORDAN
+        );
+        assert!(read(&mut worker, "Riley Brooks", 1, None).is_err());
+        worker
+            .archive
+            .ensure_chat("15550005555@s.whatsapp.net", "Jordan Lee")
+            .unwrap();
+        let several = read(&mut worker, "jordan", 1, None).unwrap_err();
+        assert!(several.contains("2 chats"), "{several}");
+        assert_eq!(
+            read(&mut worker, "Jordan Park", 1, None).unwrap().chat_id,
+            JORDAN
+        );
+    }
+
+    #[test]
+    fn search_filters_by_sender_and_date_without_words() {
+        let (mut worker, _events) = stocked();
+        let mine = SearchMessages {
+            from_me: Some(true),
+            ..everything()
+        };
+        assert_eq!(found(&mut worker, mine).0, ["m1"]);
+        let dated = SearchMessages {
+            since: Some("1970-01-01T00:16:43Z".into()),
+            until: Some("1970-01-01T00:16:45Z".into()),
+            ..everything()
+        };
+        assert_eq!(found(&mut worker, dated).0, ["m4", "m3"]);
+    }
+
+    #[test]
+    fn search_pages_with_its_cursor_and_never_reaches_locked_chats() {
+        let (mut worker, _events) = stocked();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = SearchMessages {
+                limit: Some(2),
+                cursor,
+                ..everything()
+            };
+            let (ids, next) = found(&mut worker, page);
+            seen.extend(ids);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, ["m5", "m4", "m3", "m2", "m1"]);
+    }
+
+    #[test]
+    fn read_messages_keeps_to_its_dates() {
+        let (mut worker, _events) = stocked();
+        let query = ReadMessages {
+            account: None,
+            chat: JORDAN.into(),
+            limit: Some(2),
+            before: None,
+            since: Some("1970-01-01T00:16:42Z".into()),
+            until: None,
+        };
+        let page = ask(&mut worker, |reply| Request::ReadMessages(query, reply)).unwrap();
+        assert_eq!(ids(&page), ["m4", "m5"]);
+        assert!(page.has_more);
+    }
+
+    #[test]
+    fn dates_are_local_and_a_bare_until_takes_its_whole_day() {
+        let zone = || jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        assert_eq!(when_in("2026-12-31", false, zone()), Ok(1_798_693_200));
+        assert_eq!(when_in("2026-12-31", true, zone()), Ok(1_798_779_600));
+        assert_eq!(
+            when_in("2026-12-31T21:46", false, zone()),
+            Ok(1_798_771_560)
+        );
+        assert_eq!(
+            when_in("2027-01-01T02:46:00Z", false, zone()),
+            Ok(1_798_771_560)
+        );
+        assert!(when_in("yesterday", false, zone()).is_err());
     }
 }

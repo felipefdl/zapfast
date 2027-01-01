@@ -24,7 +24,7 @@ mod favorites;
 pub use favorites::Favorite;
 mod labels;
 pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
-mod mcp; // fork: mcp
+pub(crate) mod mcp; // fork: mcp
 mod pins;
 pub use pins::{Pinned, Pinner};
 mod polls;

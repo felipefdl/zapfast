@@ -296,8 +296,8 @@ mod tests {
         let tools = result(post(&server, PATH, &headers, &list));
         assert_eq!(tool_names(&tools), listed());
         for tool in tools["tools"].as_array().unwrap() {
-            let sends = tool["name"] == "send_message";
-            assert_eq!(tool["annotations"]["readOnlyHint"], !sends);
+            let acts = tool["name"] == "send_message" || tool["name"] == "download_media";
+            assert_eq!(tool["annotations"]["readOnlyHint"], !acts);
             assert_eq!(tool["outputSchema"]["type"], "object");
         }
     }

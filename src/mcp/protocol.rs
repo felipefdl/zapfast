@@ -18,6 +18,7 @@ pub enum Request {
     ReadMessages(ReadMessages, Reply<MessagePage>),
     SearchMessages(SearchMessages, Reply<SearchResults>),
     SendMessage(SendMessage, Reply<SentMessage>),
+    Message(GetMessage, Reply<MessageState>),
 }
 
 /// Who an account is, as its worker knows it.
@@ -25,6 +26,17 @@ pub enum Request {
 pub struct Identity {
     pub name: Option<String>,
     pub connected: bool,
+}
+
+/// One message as it is now, for a tool waiting on its delivery or file.
+#[derive(Debug)]
+pub struct MessageState {
+    pub chat_id: String,
+    pub message: MessageEntry,
+    /// Whether it carries a file WhatsApp can be asked for.
+    pub has_media: bool,
+    /// Whether that file is being fetched now.
+    pub downloading: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -44,36 +56,70 @@ pub struct ListChats {
 pub struct ReadMessages {
     /// Account id from list_accounts. Only needed when several are linked.
     pub account: Option<String>,
-    /// Chat id from list_chats.
+    /// The chat: its id from list_chats, its name or part of it, or a phone
+    /// number.
     pub chat: String,
     /// How many messages to return, 50 by default and 200 at most.
     pub limit: Option<u32>,
     /// Return the messages just before this message id, to page backwards.
     pub before: Option<String>,
+    /// Only messages from this moment on: a date (2026-11-20) or a date and
+    /// time (2026-11-20T14:30), in this computer's local time unless it
+    /// carries an offset.
+    pub since: Option<String>,
+    /// Only messages before this moment, written as `since`. A date alone
+    /// includes that whole day.
+    pub until: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchMessages {
     /// Account id from list_accounts. Only needed when several are linked.
     pub account: Option<String>,
-    /// Words to look for, in any order, ignoring case and accents.
-    pub query: String,
-    /// Chat id from list_chats, to search one chat only.
+    /// Words to look for, in any order, ignoring case and accents. Leave it
+    /// out to list messages by the other filters alone.
+    pub query: Option<String>,
+    /// To search one chat only: its id, its name or part of it, or a phone
+    /// number.
     pub chat: Option<String>,
+    /// true for only the messages the user sent, false for only those
+    /// received.
+    pub from_me: Option<bool>,
+    /// Only messages from this moment on: a date (2026-11-20) or a date and
+    /// time (2026-11-20T14:30), in this computer's local time unless it
+    /// carries an offset.
+    pub since: Option<String>,
+    /// Only messages before this moment, written as `since`. A date alone
+    /// includes that whole day.
+    pub until: Option<String>,
     /// How many messages to return, 50 by default and 200 at most.
     pub limit: Option<u32>,
+    /// `next_cursor` of the previous answer, to continue with older results.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendMessage {
     /// Account id from list_accounts. Only needed when several are linked.
     pub account: Option<String>,
-    /// Chat id from list_chats.
+    /// The chat: its id from list_chats, its name or part of it, or a phone
+    /// number.
     pub chat: String,
     /// The message, with WhatsApp's own formatting marks if any.
     pub text: String,
     /// Id of a message in the same chat to quote.
     pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetMessage {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id from list_chats, its name or part of it, or a phone
+    /// number.
+    pub chat: String,
+    /// The message's id, from read_messages or search_messages.
+    pub message: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -120,7 +166,7 @@ pub struct ChatEntry {
     /// Whether the account's own user wrote the last message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_from_me: Option<bool>,
-    /// Who wrote the last message of a group, when it was someone else.
+    /// Who wrote the last message: "You", or the person's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_sender: Option<String>,
 }
@@ -148,6 +194,10 @@ pub struct MessageEntry {
     pub kind: String,
     /// The text, or a short description with the caption for other kinds.
     pub text: String,
+    /// Where the message's picture, video, sound or document is on this
+    /// computer, once downloaded. Without it, download_media fetches it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Id of the message it quotes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
@@ -160,8 +210,12 @@ pub struct MessageEntry {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SearchResults {
-    /// Newest first; across all chats, those with the exact phrase come first.
+    /// Newest first.
     pub results: Vec<SearchHit>,
+    /// Pass as `cursor`, with the same filters, for older results. Absent
+    /// when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -177,7 +231,18 @@ pub struct SentMessage {
     /// The new message's id, when it is known already.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// Always "accepted": ZapFast took the message and is sending it.
-    /// read_messages shows whether it was delivered.
+    /// sent, delivered or read: WhatsApp has it, do not send it again.
+    /// pending: ZapFast took it and is still sending; read_messages shows how
+    /// it ends, do not send it again. failed: it did not go out.
     pub status: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MediaFile {
+    pub chat_id: String,
+    pub message_id: String,
+    /// image, video, voice, audio, document, sticker, and so on.
+    pub kind: String,
+    /// The file's path on this computer.
+    pub file: String,
 }
