@@ -6,6 +6,8 @@ protocol. These notes are for coding agents and new contributors.
 
 This checkout is a personal fork: read `FORK.md` first. It overrides the Product boundaries on automation and MCP, and every edit to an upstream file must follow its `fork:` hook convention.
 
+For the full gate commands, see [Definition of done](#definition-of-done). <!-- fork: keep the gate discoverable in a truncated guide -->
+
 ## Product boundaries
 
 - Keep it a small native client. No browser engine, no telemetry, no
@@ -896,7 +898,7 @@ A release is not finished when the tag is pushed. Do these in order:
   `--demo-shot` to look at the result.
 - Update the docs site (`docs/`) when user-visible behaviour, settings,
   files, or network access changes. The README stays a short pointer to it.
-- Run the full checks before finishing:
+- For focused checks, use `cargo test --locked <filter>` with the affected features and exercise changed UI in the running app. Full checks: <!-- fork: scope verification -->
 
   ```sh
   cargo fmt --all --check
