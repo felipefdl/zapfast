@@ -50,6 +50,7 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
 
 /// An updater on the proxy-aware reqwest client.
 pub fn updater() -> anyhow::Result<Updater> {
+    anyhow::ensure!(cfg!(test), "This fork is updated by hand"); // fork: no upstream self-update
     crate::proxy::https_ready();
     let mut builder = reqwest::blocking::Client::builder();
     if let Some(proxy) = crate::proxy::reqwest_proxy().map_err(anyhow::Error::msg)? {

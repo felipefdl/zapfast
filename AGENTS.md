@@ -4,6 +4,8 @@ ZapFast is a small native WhatsApp client: Rust, egui, and the
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library for the
 protocol. These notes are for coding agents and new contributors.
 
+This checkout is a personal fork: read `FORK.md` first. It overrides the Product boundaries on automation and MCP, and every edit to an upstream file must follow its `fork:` hook convention.
+
 ## Product boundaries
 
 - Keep it a small native client. No browser engine, no telemetry, no
