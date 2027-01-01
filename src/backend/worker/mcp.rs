@@ -9,8 +9,8 @@ use super::Worker;
 use crate::archive::mcp::{Filter, Position};
 use crate::mcp::protocol::{
     ChatEntry, ChatList, GetMessage, Identity, ListChats, MessageEntry, MessagePage, MessageState,
-    ReadMessages, Reply, Request, SearchHit, SearchMessages, SearchResults, SendMessage,
-    SentMessage,
+    Prepare, Prepared, ReadMessages, Reply, Request, SearchHit, SearchMessages, SearchResults,
+    SendMessage, SentAfter, SentMessage,
 };
 use crate::model::{Chat, Content, Delivery, Message, ReplyTarget};
 use crate::util::search_key;
@@ -32,6 +32,8 @@ impl Worker {
             Request::SearchMessages(query, reply) => answer(reply, || self.mcp_search(&query)),
             Request::SendMessage(message, reply) => answer(reply, || self.mcp_send(message)),
             Request::Message(query, reply) => answer(reply, || self.mcp_state(&query)),
+            Request::Prepare(query, reply) => answer(reply, || self.mcp_prepare(&query)),
+            Request::SentAfter(query, reply) => answer(reply, || self.mcp_sent_after(&query)),
         }
     }
 
@@ -330,6 +332,46 @@ impl Worker {
             results,
             next_cursor,
         })
+    }
+
+    /// The chat a tool is about to act on, which must take messages when
+    /// the tool sends some.
+    fn mcp_prepare(&self, query: &Prepare) -> Result<Prepared, String> {
+        let chat = self.mcp_chat(&query.chat)?;
+        if query.sends {
+            if self.connected_client().is_none() {
+                return Err(
+                    "The account is not connected to WhatsApp. Nothing was sent.".to_owned(),
+                );
+            }
+            if !self.destination_writable(&chat.id) {
+                return Err(
+                    "This chat takes no messages: it is read-only or blocked. Nothing was sent."
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(Prepared {
+            last_row: self.archive.last_message_row().map_err(unreadable)?,
+            chat_name: plain(&chat.name),
+            chat_id: chat.id,
+        })
+    }
+
+    /// Our own message filed in the chat since a tool prepared to send.
+    fn mcp_sent_after(&self, query: &SentAfter) -> Result<Option<MessageEntry>, String> {
+        let id = self
+            .archive
+            .own_message_after(&query.chat_id, query.row)
+            .map_err(unreadable)?;
+        let message = match id {
+            Some(id) => self
+                .archive
+                .message(&query.chat_id, &id)
+                .map_err(unreadable)?,
+            None => None,
+        };
+        Ok(message.map(|message| self.mcp_message(message)))
     }
 
     /// One message as it is now, for a tool waiting on its delivery or file.
@@ -914,6 +956,43 @@ mod tests {
         let page = ask(&mut worker, |reply| Request::ReadMessages(query, reply)).unwrap();
         assert_eq!(ids(&page), ["m4", "m5"]);
         assert!(page.has_more);
+    }
+
+    fn prepare(worker: &mut Worker, chat: &str, sends: bool) -> Result<Prepared, String> {
+        let query = Prepare {
+            chat: chat.into(),
+            sends,
+        };
+        ask(worker, |reply| Request::Prepare(query, reply))
+    }
+
+    #[test]
+    fn a_tool_acts_on_unlocked_chats_and_sends_only_while_connected() {
+        let (mut worker, _events) = stocked();
+        assert_eq!(
+            prepare(&mut worker, "jordan", false).unwrap().chat_id,
+            JORDAN
+        );
+        assert!(prepare(&mut worker, LOCKED, false).is_err());
+        let offline = prepare(&mut worker, JORDAN, true).unwrap_err();
+        assert!(offline.contains("not connected"), "{offline}");
+    }
+
+    #[test]
+    fn a_tool_finds_what_it_sent_after_preparing() {
+        let (mut worker, _events) = stocked();
+        let chat = prepare(&mut worker, JORDAN, false).unwrap();
+        let after = |worker: &mut Worker| {
+            let query = SentAfter {
+                chat_id: JORDAN.into(),
+                row: chat.last_row,
+            };
+            ask(worker, |reply| Request::SentAfter(query, reply)).unwrap()
+        };
+        assert!(after(&mut worker).is_none());
+        let row = message(JORDAN, "photo", 2_000, true);
+        worker.archive.insert_message(&row, None).unwrap();
+        assert_eq!(after(&mut worker).unwrap().id, "photo");
     }
 
     #[test]

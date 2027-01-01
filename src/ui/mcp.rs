@@ -231,7 +231,7 @@ mod tests {
         let mut output = egui::FullOutput::default();
         for _ in 0..3 {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1400.0))),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 2600.0))),
                 ..Default::default()
             };
             output = ctx.run_ui(input, |ui| show(app, ui));

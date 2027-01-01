@@ -19,6 +19,8 @@ pub enum Request {
     SearchMessages(SearchMessages, Reply<SearchResults>),
     SendMessage(SendMessage, Reply<SentMessage>),
     Message(GetMessage, Reply<MessageState>),
+    Prepare(Prepare, Reply<Prepared>),
+    SentAfter(SentAfter, Reply<Option<MessageEntry>>),
 }
 
 /// Who an account is, as its worker knows it.
@@ -245,4 +247,239 @@ pub struct MediaFile {
     pub kind: String,
     /// The file's path on this computer.
     pub file: String,
+}
+
+/// Asks which chat a tool means before it acts on it.
+#[derive(Debug)]
+pub struct Prepare {
+    pub chat: String,
+    /// Whether the tool sends to the chat, which needs a connection and a
+    /// chat that takes messages.
+    pub sends: bool,
+}
+
+#[derive(Debug)]
+pub struct Prepared {
+    pub chat_id: String,
+    pub chat_name: String,
+    /// The archive's last row, to find what the tool sends after it.
+    pub last_row: i64,
+}
+
+/// Asks for our own message filed in a chat after a row.
+#[derive(Debug)]
+pub struct SentAfter {
+    pub chat_id: String,
+    pub row: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendFiles {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Absolute paths of files on this computer. Pictures, videos and audio
+    /// go as media, anything else as a document.
+    pub paths: Vec<String>,
+    /// Text shown with the first file.
+    pub caption: Option<String>,
+    /// Send every file as a document with its original bytes.
+    #[serde(default)]
+    pub as_document: bool,
+    /// Send the one photo or video as a view-once message.
+    #[serde(default)]
+    pub view_once: bool,
+    /// Id of a message in the same chat to quote.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendVoice {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Absolute path of an audio file on this computer: OGG/Opus, MP3, M4A
+    /// or WAV.
+    pub path: String,
+    /// Id of a message in the same chat to quote.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendLocation {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Id of a message in the same chat to quote.
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendContact {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat to send the card to: its id, its name or part of it, or a
+    /// phone number.
+    pub chat: String,
+    /// Whose card: the person's chat id, name or phone number.
+    pub contact: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreatePoll {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    pub question: String,
+    /// Two to twelve answers.
+    pub options: Vec<String>,
+    /// Whether people may pick several answers.
+    #[serde(default)]
+    pub multiple: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VotePoll {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// The poll's message id.
+    pub message: String,
+    /// The answers to pick, counted from 0 in the order read_messages lists
+    /// them. Empty takes the vote back.
+    pub options: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct React {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// The message's id.
+    pub message: String,
+    /// One emoji. Empty removes the user's reaction.
+    pub emoji: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditMessage {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Id of one of the user's own text messages.
+    pub message: String,
+    /// The new text.
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteMessage {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// The message's id.
+    pub message: String,
+    /// true deletes the user's own message for everyone in the chat; false
+    /// removes it from the user's devices only.
+    #[serde(default)]
+    pub for_everyone: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ForwardMessages {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat the messages are in: its id, its name or part of it, or a
+    /// phone number.
+    pub chat: String,
+    /// Ids of the messages to forward, which go oldest first.
+    pub messages: Vec<String>,
+    /// The chats to forward to, each named as `chat` is.
+    pub to: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StarMessage {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// The message's id.
+    pub message: String,
+    /// false takes the star off.
+    pub starred: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PinMessage {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// The message's id.
+    pub message: String,
+    /// How long it stays pinned for everyone: "24h", "7d" or "always";
+    /// "off" unpins it.
+    pub duration: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MarkChat {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// true marks the chat as read, which may send read receipts; false
+    /// marks it unread.
+    pub read: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateChat {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The chat: its id, its name or part of it, or a phone number.
+    pub chat: String,
+    /// Archive the chat, or take it out of the archive.
+    pub archived: Option<bool>,
+    /// Pin the chat to the top of the list, or unpin it.
+    pub pinned: Option<bool>,
+    /// Mute the chat's notifications, or unmute it.
+    pub muted: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StartChat {
+    /// Account id from list_accounts. Only needed when several are linked.
+    pub account: Option<String>,
+    /// The person's phone number with its country code, such as
+    /// +1 555 000 1111.
+    pub number: String,
+    /// What to call the chat until WhatsApp names it.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Done {
+    pub chat_id: String,
+    pub chat_name: String,
+    /// For something sent: sent, delivered or read once WhatsApp has it,
+    /// pending while ZapFast is still sending it (do not send it again),
+    /// failed when it did not go out. For anything else "requested":
+    /// ZapFast took the request, and list_chats or read_messages shows its
+    /// result.
+    pub status: String,
+    /// The new message's id, for something sent and filed already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
